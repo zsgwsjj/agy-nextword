@@ -1,0 +1,34 @@
+{
+  "name": "agy-nextword",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "zsgwsjj",
+  "description": "Antigravity plugin for instant next-prompt prediction with a one-click inline pill and Gemini Helium-powered side pane",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zsgwsjj/agy-nextword.git"
+  },
+  "keywords": [
+    "antigravity",
+    "antigravity-plugin",
+    "mcp-app",
+    "next-prompt",
+    "gemini"
+  ],
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "build": "npm run build:ui",
+    "install:plugin": "bash ./install.sh",
+    "test": "node scripts/test-e2e.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

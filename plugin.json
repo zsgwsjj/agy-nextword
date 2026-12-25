@@ -1,0 +1,21 @@
+{
+  "name": "agy-nextword",
+  "displayName": "Next Prompt Predictor",
+  "description": "Predicts your next likely follow-up prompt after each turn with an inline one-click pill above the composer and a Gemini Helium-powered side pane.",
+  "version": "0.1.0",
+  "author": {
+    "name": "zsgwsjj",
+    "url": "https://github.com/zsgwsjj"
+  },
+  "homepage": "https://github.com/zsgwsjj/agy-nextword",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zsgwsjj/agy-nextword"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Next Prompt side pane",
+    "Show my predicted next prompt",
+    "Configure Next Prompt predictor model"
+  ]
+}

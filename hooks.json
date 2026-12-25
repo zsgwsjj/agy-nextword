@@ -1,0 +1,18 @@
+{
+  "agy-nextword-on-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./bin/run-hook.sh",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "./bin/run-post-invocation.sh",
+        "timeout": 3
+      }
+    ]
+  }
+}
