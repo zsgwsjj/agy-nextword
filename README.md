@@ -4,6 +4,8 @@
 >
 > An Antigravity plugin that predicts **1 crisp, natural follow-up prompt** at the bottom of every turn—rendered as a lightweight one-click inline pill right above the composer, backed by a warm **Gemini Helium (Low)** side-pane engine.
 
+![agy-nextword preview](./assets/preview.png)
+
 ---
 
 ## Features / 核心特性
