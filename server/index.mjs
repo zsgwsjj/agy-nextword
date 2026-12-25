@@ -11,6 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const APP_URI = "ui://nextword/app.html";
 const INLINE_URI = "ui://nextword/inline.html";
+const MAX_SESSIONS = 12;
 
 function parseDataDirArg() {
   for (const arg of process.argv.slice(2)) {
@@ -38,6 +39,7 @@ const DEFAULT_CONFIG = {
   model: "gemini-helium-low",
   count: 1,
   enabled: true,
+  ensureInline: true,
 };
 
 function loadConfig() {
@@ -52,33 +54,58 @@ function saveConfig(cfg) {
   writeJsonAtomic(paths.configFile, cfg);
 }
 
-const DEFAULT_STATE = {
-  status: "idle", // idle | predicting | ready | error | paused
-  updatedAt: null,
-  triggerId: null,
-  conversationId: "",
-  cwd: "",
-  lastUserInput: "",
-  model: DEFAULT_CONFIG.model,
-  latencyMs: null,
-  error: null,
-  suggestions: [],
-};
-
-function loadState() {
-  const saved = readJsonSafe(paths.stateFile, {});
+function createEmptySession(conversationId = "") {
   return {
-    ...DEFAULT_STATE,
-    ...(saved && typeof saved === "object" ? saved : {}),
+    status: "idle", // idle | predicting | ready | error | paused
+    updatedAt: null,
+    triggerId: null,
+    conversationId,
+    cwd: "",
+    workspaceName: "",
+    lastUserInput: "",
+    model: DEFAULT_CONFIG.model,
+    latencyMs: null,
+    error: null,
+    suggestions: [],
+    lastTrigger: null,
+  };
+}
+
+function loadStore() {
+  const saved = readJsonSafe(paths.stateFile, null);
+  if (saved && typeof saved === "object" && saved.sessions && typeof saved.sessions === "object") {
+    return {
+      latestConversationId: saved.latestConversationId || "",
+      sessions: saved.sessions,
+    };
+  }
+  // Migrate legacy single-session state.json seamlessly
+  if (saved && typeof saved === "object" && Array.isArray(saved.suggestions)) {
+    const cid = saved.conversationId || "default";
+    return {
+      latestConversationId: cid,
+      sessions: {
+        [cid]: {
+          ...createEmptySession(cid),
+          ...saved,
+          workspaceName: saved.cwd ? path.basename(saved.cwd) : "",
+        },
+      },
+    };
+  }
+  return {
+    latestConversationId: "",
+    sessions: {},
   };
 }
 
 let config = loadConfig();
-let state = loadState();
-let lastProcessedTriggerId = state.triggerId || null;
-let lastInlineSyncAt = 0;
+let store = loadStore();
+let lastProcessedTriggerId = null;
+let lastProcessedInlineId = null;
+const recentInlineByConv = new Map(); // convId -> timestamp ms
 let isPredicting = false;
-let pendingRequest = null; // { trigger, hint }
+const pendingQueue = new Map(); // convId -> { trigger, hint }
 
 const predictor = new WarmAgyPredictor({
   workerCwd: paths.workerCwd,
@@ -86,104 +113,213 @@ const predictor = new WarmAgyPredictor({
   maxTurnsBeforeRecycle: 15,
 });
 
-function persistState(patch) {
-  state = {
-    ...state,
-    ...patch,
-    updatedAt: new Date().toISOString(),
-  };
-  writeJsonAtomic(paths.stateFile, state);
+function pruneSessions() {
+  const entries = Object.entries(store.sessions);
+  if (entries.length <= MAX_SESSIONS) return;
+  entries.sort((a, b) => {
+    const ta = a[1]?.updatedAt ? Date.parse(a[1].updatedAt) : 0;
+    const tb = b[1]?.updatedAt ? Date.parse(b[1].updatedAt) : 0;
+    return tb - ta;
+  });
+  store.sessions = Object.fromEntries(entries.slice(0, MAX_SESSIONS));
 }
 
-function getSnapshot() {
+function persistSession(convId, patch, { makeLatest = true } = {}) {
+  const key = convId || "default";
+  const prev = store.sessions[key] || createEmptySession(key);
+  store.sessions[key] = {
+    ...prev,
+    ...patch,
+    conversationId: key,
+    updatedAt: new Date().toISOString(),
+  };
+  if (makeLatest) {
+    store.latestConversationId = key;
+  }
+  pruneSessions();
+  writeJsonAtomic(paths.stateFile, store);
+}
+
+function getSortedSessionSummaries() {
+  return Object.values(store.sessions)
+    .sort((a, b) => {
+      const ta = a?.updatedAt ? Date.parse(a.updatedAt) : 0;
+      const tb = b?.updatedAt ? Date.parse(b.updatedAt) : 0;
+      return tb - ta;
+    })
+    .map((s) => ({
+      conversationId: s.conversationId,
+      workspaceName: s.workspaceName || (s.cwd ? path.basename(s.cwd) : ""),
+      lastUserInput: s.lastUserInput || "",
+      status: s.status,
+      updatedAt: s.updatedAt,
+      suggestionCount: Array.isArray(s.suggestions) ? s.suggestions.length : 0,
+    }));
+}
+
+function sanitizeSessionForUi(session) {
+  if (!session) return createEmptySession("");
+  const { lastTrigger: _omit, ...rest } = session;
   return {
-    state,
+    ...rest,
+    canRegenerate: Boolean(session.lastTrigger),
+  };
+}
+
+function getSnapshot(requestedConvId = "") {
+  const sessions = getSortedSessionSummaries();
+  let selectedId = requestedConvId && store.sessions[requestedConvId]
+    ? requestedConvId
+    : store.latestConversationId && store.sessions[store.latestConversationId]
+      ? store.latestConversationId
+      : sessions[0]?.conversationId || "";
+
+  const activeSession = selectedId ? store.sessions[selectedId] : createEmptySession("");
+  return {
+    state: sanitizeSessionForUi(activeSession),
+    selectedConversationId: selectedId,
+    latestConversationId: store.latestConversationId,
+    sessions,
     config,
     worker: predictor.getStatus(),
     models: AVAILABLE_MODELS,
   };
 }
 
-async function runPredictionJob(trigger, { hint = "" } = {}) {
+async function runPredictionJob(trigger, { hint = "", makeLatest = true } = {}) {
+  const convId = trigger.conversationId || "default";
+  const workspaceName = trigger.workspaceName || (trigger.cwd ? path.basename(trigger.cwd) : "");
+
   if (!config.enabled && !hint) {
-    persistState({
-      status: "paused",
-      triggerId: trigger.id,
-      conversationId: trigger.conversationId || "",
-      lastUserInput: trigger.lastUserInput || "",
-    });
+    persistSession(
+      convId,
+      {
+        status: "paused",
+        triggerId: trigger.id,
+        cwd: trigger.cwd || "",
+        workspaceName,
+        lastUserInput: trigger.lastUserInput || "",
+        lastTrigger: trigger,
+      },
+      { makeLatest }
+    );
     return;
   }
 
   if (isPredicting) {
-    pendingRequest = { trigger, hint };
+    // Queue latest trigger per conversation without dropping other conversations
+    pendingQueue.set(convId, { trigger, hint, makeLatest });
     return;
   }
 
   isPredicting = true;
   lastProcessedTriggerId = trigger.id;
 
-  persistState({
-    status: "predicting",
-    triggerId: trigger.id,
-    conversationId: trigger.conversationId || "",
-    cwd: trigger.cwd || "",
-    lastUserInput: trigger.lastUserInput || "",
-    model: config.model,
-    error: null,
-  });
+  persistSession(
+    convId,
+    {
+      status: "predicting",
+      triggerId: trigger.id,
+      cwd: trigger.cwd || "",
+      workspaceName,
+      lastUserInput: trigger.lastUserInput || "",
+      model: config.model,
+      error: null,
+      lastTrigger: trigger,
+    },
+    { makeLatest }
+  );
 
   try {
-    log(`Predicting for trigger=${trigger.id} model=${config.model}`);
+    log(`Predicting for conv=${convId.slice(0, 8)} trigger=${trigger.id} model=${config.model}`);
     const result = await predictor.predict(trigger, {
       model: config.model,
       count: config.count,
       hint,
     });
 
-    persistState({
-      status: "ready",
-      triggerId: trigger.id,
-      conversationId: trigger.conversationId || "",
-      cwd: trigger.cwd || "",
-      lastUserInput: trigger.lastUserInput || "",
-      model: result.model,
-      latencyMs: result.latencyMs,
-      error: null,
-      suggestions: result.suggestions,
-    });
-    log(`Prediction ready in ${result.latencyMs}ms (${result.suggestions.length} suggestions)`);
+    persistSession(
+      convId,
+      {
+        status: "ready",
+        triggerId: trigger.id,
+        cwd: trigger.cwd || "",
+        workspaceName,
+        lastUserInput: trigger.lastUserInput || "",
+        model: result.model,
+        latencyMs: result.latencyMs,
+        error: null,
+        suggestions: result.suggestions,
+        lastTrigger: trigger,
+      },
+      { makeLatest }
+    );
+    log(`Prediction ready for conv=${convId.slice(0, 8)} in ${result.latencyMs}ms (${result.suggestions.length} suggestions)`);
   } catch (err) {
-    log(`Prediction error: ${err.message}`);
-    persistState({
-      status: "error",
-      triggerId: trigger.id,
-      model: config.model,
-      error: err.message,
-    });
+    log(`Prediction error for conv=${convId.slice(0, 8)}: ${err.message}`);
+    persistSession(
+      convId,
+      {
+        status: "error",
+        triggerId: trigger.id,
+        model: config.model,
+        error: err.message,
+        lastTrigger: trigger,
+      },
+      { makeLatest }
+    );
   } finally {
     isPredicting = false;
-    if (pendingRequest) {
-      const next = pendingRequest;
-      pendingRequest = null;
-      runPredictionJob(next.trigger, { hint: next.hint });
+    const nextEntry = pendingQueue.entries().next();
+    if (!nextEntry.done) {
+      const [nextConvId, nextJob] = nextEntry.value;
+      pendingQueue.delete(nextConvId);
+      runPredictionJob(nextJob.trigger, { hint: nextJob.hint, makeLatest: nextJob.makeLatest });
     }
   }
 }
 
 const IS_INTERNAL_WORKER = process.env.AGY_NEXTWORD_INTERNAL === "1";
 
+function checkInlineEventFile() {
+  if (IS_INTERNAL_WORKER) return;
+  const ev = readJsonSafe(paths.inlineEventFile, null);
+  if (!ev || !ev.id || ev.id === lastProcessedInlineId) return;
+  lastProcessedInlineId = ev.id;
+
+  const convId = ev.conversationId || "default";
+  recentInlineByConv.set(convId, Date.now());
+  persistSession(convId, {
+    status: "ready",
+    cwd: ev.cwd || "",
+    workspaceName: ev.workspaceName || (ev.cwd ? path.basename(ev.cwd) : ""),
+    lastUserInput: ev.lastUserInput || "",
+    model: "inline",
+    latencyMs: 0,
+    error: null,
+    suggestions: ev.suggestion ? [ev.suggestion] : [],
+  });
+}
+
 function checkTriggerFile() {
   if (IS_INTERNAL_WORKER) return;
+  checkInlineEventFile();
+
   const trigger = readJsonSafe(paths.triggerFile, null);
   if (!trigger || !trigger.id) return;
   if (trigger.id === lastProcessedTriggerId) return;
-  if (pendingRequest?.trigger?.id === trigger.id) return;
-  // If suggest_next_prompt already supplied a fresh inline suggestion within the last 10s, skip redundant background prediction.
-  if (Date.now() - lastInlineSyncAt < 10000) {
+  const convId = trigger.conversationId || "default";
+  if (pendingQueue.get(convId)?.trigger?.id === trigger.id) return;
+
+  // Skip duplicate background prediction if THIS SAME conversation just emitted an inline pill < 12s ago
+  const lastInlineAt = recentInlineByConv.get(convId) || 0;
+  if (Date.now() - lastInlineAt < 12000) {
     lastProcessedTriggerId = trigger.id;
+    // Still save lastTrigger so user can click "重测" on this session later
+    persistSession(convId, { lastTrigger: trigger }, { makeLatest: false });
     return;
   }
+
   runPredictionJob(trigger);
 }
 
@@ -192,7 +328,7 @@ let fsWatcher = null;
 if (!IS_INTERNAL_WORKER) {
   try {
     fsWatcher = fs.watch(paths.dataDir, (_, filename) => {
-      if (!filename || filename === "trigger.json") {
+      if (!filename || filename === "trigger.json" || filename === "inline-event.json") {
         checkTriggerFile();
       }
     });
@@ -226,7 +362,7 @@ function loadHtmlBundle(envVar, fileName) {
 
 const server = new McpServer({
   name: "agy-nextword",
-  version: "0.1.0",
+  version: "0.2.0",
 });
 
 // 1. Side-pane UI Resource
@@ -234,7 +370,7 @@ server.registerResource(
   "Next Prompt UI",
   APP_URI,
   {
-    description: "Interactive side pane displaying predicted next prompt with one-click send.",
+    description: "Interactive side pane displaying per-conversation predicted next prompts with one-click send.",
     mimeType: "text/html;profile=mcp-app",
     _meta: {
       ui: {
@@ -258,7 +394,7 @@ server.registerResource(
   })
 );
 
-// 1b. Compact Inline UI Resource (renders right below assistant reply, above input box)
+// 1b. Compact Inline UI Resource
 server.registerResource(
   "Next Prompt Inline Pill",
   INLINE_URI,
@@ -293,7 +429,7 @@ server.registerResource(
   })
 );
 
-// 2a. Inline single-prompt suggestion tool (renders 1 clickable pill directly at bottom of reply)
+// 2a. Inline single-prompt suggestion tool
 server.registerTool(
   "suggest_next_prompt",
   {
@@ -310,7 +446,7 @@ server.registerTool(
         .string()
         .max(16)
         .optional()
-        .describe("Short 2-5 character tag summarizing the intent (e.g. '继续优化', '运行测试')."),
+        .describe("Short 2-4 character tag summarizing the intent (e.g. '跑测试', '调样式')."),
     },
     _meta: {
       ui: {
@@ -327,14 +463,17 @@ server.registerTool(
       prompt,
     };
 
-    lastInlineSyncAt = Date.now();
-    persistState({
-      status: "ready",
-      model: "inline",
-      latencyMs: 0,
-      error: null,
-      suggestions: [suggestion],
-    });
+    // Note: PostInvocation hook will immediately write inline-event.json with exact conversationId.
+    // Only fall back to updating latestConversationId if no PostInvocation event arrives (e.g. offline tests).
+    if (IS_INTERNAL_WORKER || !store.latestConversationId) {
+      persistSession(store.latestConversationId || "default", {
+        status: "ready",
+        model: "inline",
+        latencyMs: 0,
+        error: null,
+        suggestions: [suggestion],
+      });
+    }
 
     return {
       content: [{ type: "text", text: `Suggested next prompt rendered inline: ${prompt}` }],
@@ -343,13 +482,13 @@ server.registerTool(
   }
 );
 
-// 2. Side-pane entrypoint tool (model + app + aux_pane "+" menu)
+// 2b. Side-pane entrypoint tool
 server.registerTool(
   "open_nextword",
   {
     title: "Next Prompt",
     description:
-      "Open the Next Prompt Predictor side pane showing automatically predicted follow-up prompts after each turn.",
+      "Open the Next Prompt Predictor side pane showing automatically predicted follow-up prompts per conversation.",
     inputSchema: {},
     _meta: {
       ui: {
@@ -371,7 +510,7 @@ server.registerTool(
     const count = snapshot.state.suggestions?.length || 0;
     const summary =
       count > 0
-        ? `Next Prompt Predictor ready (${count} suggestions from ${snapshot.config.model}).`
+        ? `Next Prompt Predictor ready (${count} suggestion, ${snapshot.sessions.length} tracked sessions).`
         : `Next Prompt Predictor side pane opened (status: ${snapshot.state.status}, model: ${snapshot.config.model}).`;
     return {
       content: [{ type: "text", text: summary }],
@@ -380,22 +519,24 @@ server.registerTool(
   }
 );
 
-// 3. App-only tool: poll current prediction state
+// 3. App-only tool: poll state (supports selecting/pinning a specific conversationId)
 server.registerTool(
   "nextword_get_state",
   {
     title: "Get Next Prompt State",
-    description: "Returns the latest predicted next prompts and worker status.",
-    inputSchema: {},
+    description: "Returns predicted next prompt state for the selected or latest conversation.",
+    inputSchema: {
+      conversationId: z.string().optional(),
+    },
     _meta: {
       ui: {
         visibility: ["app"],
       },
     },
   },
-  async () => {
+  async (args) => {
     checkTriggerFile();
-    const snapshot = getSnapshot();
+    const snapshot = getSnapshot(args?.conversationId || "");
     return {
       content: [{ type: "text", text: JSON.stringify({ status: snapshot.state.status }) }],
       structuredContent: snapshot,
@@ -403,16 +544,18 @@ server.registerTool(
   }
 );
 
-// 4. App-only tool: update predictor config (model, count, enabled)
+// 4. App-only tool: update predictor config
 server.registerTool(
   "nextword_update_config",
   {
     title: "Update Next Prompt Config",
-    description: "Update the background prediction model, suggestion count, or pause state.",
+    description: "Update the background prediction model, suggestion count, pause state, or guaranteed inline mode.",
     inputSchema: {
       model: z.string().optional(),
       count: z.number().int().min(1).max(3).optional(),
       enabled: z.boolean().optional(),
+      ensureInline: z.boolean().optional(),
+      conversationId: z.string().optional(),
     },
     _meta: {
       ui: {
@@ -427,37 +570,32 @@ server.registerTool(
       ...(args.model ? { model: args.model } : {}),
       ...(typeof args.count === "number" ? { count: args.count } : {}),
       ...(typeof args.enabled === "boolean" ? { enabled: args.enabled } : {}),
+      ...(typeof args.ensureInline === "boolean" ? { ensureInline: args.ensureInline } : {}),
     };
     saveConfig(config);
 
-    if (!config.enabled) {
-      persistState({ status: "paused" });
-    } else {
-      if (state.status === "paused") {
-        persistState({ status: state.suggestions.length > 0 ? "ready" : "idle" });
-      }
-      if (config.model !== prevModel || predictor.getStatus().status === "cold") {
-        predictor.ensureWarm(config.model).catch((err) => {
-          log(`Re-warm on config update failed: ${err.message}`);
-        });
-      }
+    if (config.enabled && (config.model !== prevModel || predictor.getStatus().status === "cold")) {
+      predictor.ensureWarm(config.model).catch((err) => {
+        log(`Re-warm on config update failed: ${err.message}`);
+      });
     }
 
-    const snapshot = getSnapshot();
+    const snapshot = getSnapshot(args?.conversationId || "");
     return {
-      content: [{ type: "text", text: `Updated config: model=${config.model}, enabled=${config.enabled}` }],
+      content: [{ type: "text", text: `Updated config: model=${config.model}, enabled=${config.enabled}, ensureInline=${config.ensureInline}` }],
       structuredContent: snapshot,
     };
   }
 );
 
-// 5. App-only tool: regenerate predictions for the latest turn
+// 5. App-only tool: regenerate predictions for the selected (or latest) conversation
 server.registerTool(
   "nextword_regenerate",
   {
     title: "Regenerate Next Prompts",
-    description: "Re-runs next-prompt prediction on the latest conversation turn.",
+    description: "Re-runs next-prompt prediction on the selected or latest conversation turn.",
     inputSchema: {
+      conversationId: z.string().optional(),
       hint: z.string().max(200).optional(),
     },
     _meta: {
@@ -467,23 +605,29 @@ server.registerTool(
     },
   },
   async (args) => {
-    const trigger = readJsonSafe(paths.triggerFile, null);
-    if (!trigger) {
+    const requestedId = args?.conversationId || store.latestConversationId;
+    const targetSession = requestedId ? store.sessions[requestedId] : null;
+    const baseTrigger = targetSession?.lastTrigger || readJsonSafe(paths.triggerFile, null);
+
+    if (!baseTrigger) {
       return {
-        content: [{ type: "text", text: "No completed turn captured yet." }],
-        structuredContent: getSnapshot(),
+        content: [{ type: "text", text: "No completed turn captured yet for this conversation." }],
+        structuredContent: getSnapshot(requestedId),
       };
     }
 
     const regenTrigger = {
-      ...trigger,
+      ...baseTrigger,
       id: `regen-${Date.now()}`,
     };
-    runPredictionJob(regenTrigger, { hint: args.hint || "" });
+    runPredictionJob(regenTrigger, {
+      hint: args.hint || "",
+      makeLatest: !args?.conversationId,
+    });
 
     return {
-      content: [{ type: "text", text: "Regenerating predictions..." }],
-      structuredContent: getSnapshot(),
+      content: [{ type: "text", text: "Regenerating prediction..." }],
+      structuredContent: getSnapshot(requestedId),
     };
   }
 );

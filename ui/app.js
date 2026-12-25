@@ -8,6 +8,7 @@ const app = new App({ name: "Next Prompt Predictor", version: "0.1.0" }, {});
 
 let snapshot = null;
 let capabilities = { message: false, updateModelContext: false };
+let pinnedConvId = null; // null = follow latest; string = stay locked to that conversation
 let editingId = null;
 let editingText = "";
 let sendingId = null;
@@ -158,7 +159,10 @@ async function updateConfig(patch) {
   try {
     const res = await app.callServerTool({
       name: "nextword_update_config",
-      arguments: patch,
+      arguments: {
+        ...patch,
+        ...(pinnedConvId ? { conversationId: pinnedConvId } : {}),
+      },
     });
     if (res?.structuredContent) {
       snapshot = res.structuredContent;
@@ -173,7 +177,7 @@ async function regenerate() {
   try {
     const res = await app.callServerTool({
       name: "nextword_regenerate",
-      arguments: {},
+      arguments: pinnedConvId ? { conversationId: pinnedConvId } : {},
     });
     if (res?.structuredContent) {
       snapshot = res.structuredContent;
@@ -191,19 +195,23 @@ async function pollState() {
   try {
     const res = await app.callServerTool({
       name: "nextword_get_state",
-      arguments: {},
+      arguments: pinnedConvId ? { conversationId: pinnedConvId } : {},
     });
     if (res?.structuredContent) {
       const prevJson = JSON.stringify({
         s: snapshot?.state,
         c: snapshot?.config,
         w: snapshot?.worker?.status,
+        l: snapshot?.sessions,
+        sel: snapshot?.selectedConversationId,
       });
       const nextSnap = res.structuredContent;
       const nextJson = JSON.stringify({
         s: nextSnap?.state,
         c: nextSnap?.config,
         w: nextSnap?.worker?.status,
+        l: nextSnap?.sessions,
+        sel: nextSnap?.selectedConversationId,
       });
       snapshot = nextSnap;
       // Avoid interrupting user while typing inside an inline edit box
@@ -230,8 +238,10 @@ function schedulePoll(delayMs) {
 function render() {
   if (!root) return;
   const state = snapshot?.state || {};
-  const config = snapshot?.config || { model: "gemini-helium-low", enabled: true, count: 1 };
+  const config = snapshot?.config || { model: "gemini-helium-low", enabled: true, ensureInline: true, count: 1 };
   const worker = snapshot?.worker || {};
+  const sessions = Array.isArray(snapshot?.sessions) ? snapshot.sessions : [];
+  const activeConvId = snapshot?.selectedConversationId || state.conversationId || "";
   const models = snapshot?.models || [
     { id: "gemini-helium-low", label: "Helium (Low)", tag: "推荐" },
   ];
@@ -244,6 +254,15 @@ function render() {
       (m) =>
         `<option value="${escapeHtml(m.id)}" ${m.id === config.model ? "selected" : ""}>${escapeHtml(m.label)}${m.tag ? ` · ${escapeHtml(m.tag)}` : ""}</option>`
     )
+    .join("");
+
+  const sessionOptions = sessions
+    .map((s) => {
+      const prefix = s.workspaceName ? `[${s.workspaceName}] ` : "";
+      const preview = (s.lastUserInput || s.conversationId.slice(0, 8)).replace(/\s+/g, " ").slice(0, 26);
+      const isSelected = s.conversationId === activeConvId;
+      return `<option value="${escapeHtml(s.conversationId)}" ${isSelected ? "selected" : ""}>${escapeHtml(prefix + preview)}</option>`;
+    })
     .join("");
 
   let contentHtml = "";
@@ -343,8 +362,22 @@ function render() {
           <span class="toolbar-label">模型</span>
           <select class="model-select" id="model-select">${modelOptions}</select>
         </div>
-        <span class="worker-pill">${escapeHtml(getWorkerLabel(worker))}</span>
+        <button class="pin-btn ${config.ensureInline !== false ? "active" : ""}" id="btn-ensure-inline" title="若模型遗漏内联胶囊，Stop 钩子自动补发一次">
+          ${config.ensureInline !== false ? "必出内联: 开" : "必出内联: 关"}
+        </button>
       </div>
+
+      ${
+        sessions.length > 0
+          ? `<div class="session-bar">
+              <span class="toolbar-label">会话</span>
+              <select class="session-select" id="session-select">${sessionOptions}</select>
+              <button class="pin-btn ${pinnedConvId ? "active" : ""}" id="btn-pin" title="${pinnedConvId ? "已锁定当前会话，点此恢复自动跟随最新会话" : "锁定当前会话，防止其他并发会话覆盖此面板"}">
+                ${pinnedConvId ? "已锁定" : "跟随最新"}
+              </button>
+            </div>`
+          : ""
+      }
 
       ${
         state.lastUserInput
@@ -382,6 +415,38 @@ function bindEvents(suggestions, config) {
     selectEl.onchange = (e) => {
       updateConfig({ model: e.target.value });
       showToast(`已切换模型: ${e.target.value}`);
+    };
+  }
+
+  const ensureBtn = document.getElementById("btn-ensure-inline");
+  if (ensureBtn) {
+    ensureBtn.onclick = () => {
+      const next = config.ensureInline === false;
+      updateConfig({ ensureInline: next });
+      showToast(next ? "已开启内联必出兜底" : "已关闭内联必出兜底");
+    };
+  }
+
+  const sessionSelect = document.getElementById("session-select");
+  if (sessionSelect) {
+    sessionSelect.onchange = (e) => {
+      pinnedConvId = e.target.value || null;
+      pollState();
+      showToast("已切换并锁定该会话");
+    };
+  }
+
+  const pinBtn = document.getElementById("btn-pin");
+  if (pinBtn) {
+    pinBtn.onclick = () => {
+      if (pinnedConvId) {
+        pinnedConvId = null;
+        showToast("已恢复自动跟随最新会话");
+      } else {
+        pinnedConvId = snapshot?.selectedConversationId || snapshot?.state?.conversationId || null;
+        showToast("已锁定当前会话，不会被其他会话覆盖");
+      }
+      pollState();
     };
   }
 

@@ -213,6 +213,67 @@ html, body {
   white-space: nowrap;
 }
 
+.session-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  background: var(--nw-bg-secondary);
+  border: 1px solid var(--nw-border-subtle);
+}
+
+.session-select {
+  flex: 1;
+  min-width: 0;
+  appearance: none;
+  background: var(--nw-bg);
+  color: var(--nw-fg);
+  border: 1px solid var(--nw-border);
+  border-radius: 6px;
+  padding: 3px 22px 3px 8px;
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: calc(100% - 12px) 50%, calc(100% - 8px) 50%;
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+}
+
+.pin-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--nw-border);
+  background: var(--nw-bg);
+  color: var(--nw-fg-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.pin-btn:hover {
+  color: var(--nw-fg);
+  background: var(--nw-bg-tertiary);
+}
+
+.pin-btn.active {
+  background: var(--nw-accent-bg);
+  color: var(--nw-accent-fg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
 .context-strip {
   padding: 6px 10px;
   border-radius: 8px;

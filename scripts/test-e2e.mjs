@@ -59,8 +59,9 @@ fs.writeFileSync(
   console.log("PASS 1: Anti-recursion guard skipped internal hook");
 }
 
-// 2. Test normal Stop hook execution & latency
+// 2. Test normal Stop hook execution & latency (with ensureInline=false so it writes trigger.json directly)
 {
+  fs.writeFileSync(path.join(tmpDataDir, "config.json"), JSON.stringify({ ensureInline: false }), "utf8");
   const t0 = Date.now();
   const res = spawnSync(path.join(root, "bin", "run-hook.sh"), [], {
     input: JSON.stringify({
