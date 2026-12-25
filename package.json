@@ -21,6 +21,7 @@
     "build:ui": "node scripts/build-ui.mjs",
     "build": "npm run build:ui",
     "install:plugin": "bash ./install.sh",
+    "test:ci": "node scripts/test-ci.mjs",
     "test": "node scripts/test-e2e.mjs"
   },
   "dependencies": {

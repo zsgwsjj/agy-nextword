@@ -1,5 +1,8 @@
 # agy-nextword — Next Prompt Predictor for Antigravity
 
+[![CI](https://github.com/zsgwsjj/agy-nextword/actions/workflows/ci.yml/badge.svg)](https://github.com/zsgwsjj/agy-nextword/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 > 为 Google Antigravity 打造的「下一句提示词即时预测」插件：每轮回复结束自动在**对话最底部（紧贴输入框上方）**渲染 1 条极简可点击胶囊，点一下即可直接发送，也支持行内微调与侧边栏后台预测。
 >
 > An Antigravity plugin that predicts **1 crisp, natural follow-up prompt** at the bottom of every turn—rendered as a lightweight one-click inline pill right above the composer, backed by a warm **Gemini Helium (Low)** side-pane engine.
